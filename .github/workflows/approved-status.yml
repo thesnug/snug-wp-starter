@@ -1,0 +1,128 @@
+name: Publish approved CI
+# This file runs from the default branch. Never check out a PR, download
+# artifacts or execute its contents in this status-writing workflow.
+# Verify public fork identity against the live PR without running its code. Native
+# protection separately enforces current approval at merge time, including
+# dismissals and change requests. Require snug/approved-* only after rollout.
+# For a validation workflow edit, an admin must inspect the new definition,
+# comment /approve-ci-definition <full head SHA> on that PR, then rerun
+# this publisher. The approval cannot waive a failed job or bot review.
+# No shared approval producer is installed. Require a fresh approval
+# submitted while ready. A draft approval alone deliberately cannot certify CI.
+on:
+  # Validation is per commit. Native protection separately requires
+  # approval per PR. A fork cannot invalidate another PR by opening a
+  # duplicate head or by posting an untrusted review.
+  workflow_run:
+    workflows: ["CI"]
+    types: [in_progress, completed]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  publish-status:
+    concurrency:
+      group: approved-status-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
+      cancel-in-progress: false
+      queue: max
+    if: >-
+      github.event.workflow_run.event == 'pull_request_review' &&
+      startsWith(github.event.workflow_run.display_title, 'Approved PR ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify the approved head and its completed run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="repos/$GITHUB_REPOSITORY"
+          run=$(gh api "$base/actions/runs/$RUN_ID")
+          title=$(jq -r .display_title <<<"$run")
+          [[ "$title" =~ ^Approved\ PR\ ([0-9]+)\ at\ ([0-9a-f]{40})$ ]] || exit 0
+          pr=${BASH_REMATCH[1]}
+          sha=${BASH_REMATCH[2]}
+          jq -e --argjson number "$pr" --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
+            .head_sha == $sha and .head_repository.full_name != null and .event == "pull_request_review"
+            and ((.pull_requests // []) | length == 0 or any(.number == $number))' <<<"$run" >/dev/null
+          case "$(jq -r .path <<<"$run")" in
+            .github/workflows/ci.yml) suite='ci'; required='["Install dependencies"]' ;;
+            *) exit 0 ;;
+          esac
+          info=$(gh api "$base/pulls/$pr")
+          jq -e --argjson number "$pr" --arg sha "$sha" --arg repo "$(jq -r .head_repository.full_name <<<"$run")" '
+            .state == "open" and .draft == false and .head.sha == $sha
+            and .head.repo.full_name == $repo and .base.ref == "main"' <<<"$info" >/dev/null || exit 0
+          target=$(jq -r .base.ref <<<"$info")
+          jq -e --argjson pr "$pr" --arg sha "$sha" --arg target "$target" '
+            ((.pull_requests // []) | length == 0) or any(.pull_requests[]?; .number == $pr and .head.sha == $sha and .base.ref == $target)' <<<"$run" >/dev/null || exit 0
+          verify_definition() {
+            local path ancestor before after comments login
+            path=".github/workflows/$suite.yml"
+            ancestor=$(jq -er .base.sha <<<"$info") || return 1
+            [[ "$ancestor" =~ ^[0-9a-f]{40}$ ]] || return 1
+            before=$(gh api "$base/git/trees/$ancestor?recursive=1" | jq -er --arg path "$path" '
+              select(.truncated == false) | [.tree[] | select(.path == $path) | .sha][0] // "missing"') || return 1
+            after=$(gh api "$base/contents/$path?ref=$sha" --jq '.sha') || return 1
+            [[ "$before" =~ ^[0-9a-f]{40}$ && "$before" == "$after" ]] && return 0
+            comments=$(gh api "$base/issues/$pr/comments?per_page=100" --paginate --slurp) || return 1
+            while read -r login; do
+              [[ "$login" =~ ^[a-zA-Z0-9-]+$ ]] || continue
+              if gh api "$base/collaborators/$login/permission" --jq '.permission' | grep -qx admin; then
+                return 0
+              fi
+            done < <(jq -r --arg body "/approve-ci-definition $sha" '.[][] | select(.user.type == "User" and .created_at != null and .created_at == .updated_at and .body == $body) | .user.login' <<<"$comments")
+            echo "::error::An administrator must verify the changed $path and comment /approve-ci-definition $sha before rerunning this publisher."
+            return 1
+          }
+          context="snug/approved-$suite"
+          validated_at=$(jq -er .created_at <<<"$run")
+          validated_at=$(printf '%s-%020d' "$validated_at" "$RUN_ID")
+          publish() {
+            GH_TOKEN="$STATUS_TOKEN" gh api --method POST "$base/statuses/$sha" -f state="$1" -f context="$context" \
+              -f description="PR #$pr validation $validated_at" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --silent
+          }
+          # Ignore late delivery for a replaced attempt or superseded run.
+          latest=$(gh api "$base/actions/workflows/$suite.yml/runs?head_sha=$sha&event=pull_request_review&per_page=100" \
+            --paginate --slurp | jq -r "[.[].workflow_runs[] | select(.display_title == \"Approved PR $pr at $sha\")][0].id")
+          [[ "$RUN_ID" == "$latest" ]] || exit 0
+          current=$(gh api "$base/actions/runs/$RUN_ID")
+          [[ $(jq -r '[.run_attempt,.status] | @tsv' <<<"$run") == $(jq -r '[.run_attempt,.status] | @tsv' <<<"$current") ]] || exit 0
+          trusted_approval() {
+            gh api "$base/pulls/$pr/reviews?per_page=100" --paginate --slurp |
+              jq -e --arg sha "$sha" '[.[][] | select(.user.type == "User" and
+                (.author_association | IN("OWNER","MEMBER","COLLABORATOR")) and .commit_id == $sha and
+                (.state | IN("APPROVED","CHANGES_REQUESTED","DISMISSED")))] |
+                group_by(.user.id) | any(last.state == "APPROVED")' >/dev/null
+          }
+          trusted_approval || exit 0
+          publish pending
+          [[ $(jq -r .status <<<"$run") == completed ]] || exit 0
+          if [[ $(jq -r .status <<<"$run") == completed ]]; then
+            state=failure
+            jobs=$(gh api "$base/actions/runs/$RUN_ID/jobs?per_page=100" --paginate --slurp)
+            reviews=$(gh api "$base/pulls/$pr/reviews?per_page=100" --paginate --slurp)
+            if [[ $(jq -r .conclusion <<<"$run") == success ]] && verify_definition &&
+              jq -e --arg sha "$sha" '[.[][] | select(.commit_id == $sha and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))] | group_by(.user.id) | any(last.state == "APPROVED")' <<<"$reviews" >/dev/null &&
+              jq -e --argjson mandatory "$required" --arg check "Approved CI / $suite" '
+                [.[].jobs[]] | . as $jobs | ($mandatory - [$jobs[] | select(.conclusion == "success") | .name] | length == 0) and any(.name == $check and .conclusion == "success")
+                and any(.name != $check and .conclusion == "success")
+                and all(.conclusion == "success" or .conclusion == "skipped")' <<<"$jobs" >/dev/null; then
+              state=success
+            fi
+          fi
+          # A rerun can start while the evidence is being collected.
+          latest=$(gh api "$base/actions/workflows/$suite.yml/runs?head_sha=$sha&event=pull_request_review&per_page=100" \
+            --paginate --slurp | jq -r "[.[].workflow_runs[] | select(.display_title == \"Approved PR $pr at $sha\")][0].id")
+          [[ "$RUN_ID" == "$latest" ]] || exit 0
+          triggered_by=$(gh api "$base/actions/runs/$RUN_ID" --jq '[.run_attempt,.status,.conclusion] | @tsv')
+          [[ "$triggered_by" == $(jq -r '[.run_attempt,.status,.conclusion] | @tsv' <<<"$run") ]] || exit 0
+          trusted_approval || exit 0
+          publish "$state"

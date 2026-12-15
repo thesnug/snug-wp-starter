@@ -1,7 +1,12 @@
 name: CI
+run-name: ${{ github.event_name == 'pull_request_review' && (github.event.review.state == 'approved' && github.event.review.user.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) && github.event.review.commit_id == github.event.pull_request.head.sha && !github.event.pull_request.draft) && format('Approved PR {0} at {1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('{0} at {1}', github.event_name, github.sha) }}
 
 on:
-  pull_request:
+  # The approval producer is a native GitHub review on this exact revision.
+  # Native review only. A reviewer must approve after readiness so an
+  # earlier draft approval cannot start paid validation by itself.
+  pull_request_review:
+    types: [submitted]
   push:
     branches:
       - main
@@ -11,6 +16,7 @@ permissions:
 
 jobs:
   install:
+    if: ${{ github.event_name != 'pull_request_review' || (github.event.review.state == 'approved' && github.event.review.user.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) && github.event.review.commit_id == github.event.pull_request.head.sha && !github.event.pull_request.draft) }}
     name: Install dependencies
     runs-on: ubuntu-latest
     steps:
@@ -23,3 +29,20 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci --legacy-peer-deps
+
+  approved-result:
+    # An unrelated label or review must never replace this required result.
+    name: ${{ github.event_name == 'pull_request_review' && (github.event.review.state == 'approved' && github.event.review.user.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) && github.event.review.commit_id == github.event.pull_request.head.sha && !github.event.pull_request.draft) && 'Approved CI / ci' || 'No approval signal' }}
+    if: ${{ always() && github.event_name == 'pull_request_review' && (github.event.review.state == 'approved' && github.event.review.user.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) && github.event.review.commit_id == github.event.pull_request.head.sha && !github.event.pull_request.draft) }}
+    needs: [install]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require completed validation on the approved revision
+        env:
+          REQUIRED: ${{ needs.install.result == 'success' }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          test "$REQUIRED" = true
+          jq -e 'index("success") != null and all(. == "success" or . == "skipped")' <<<"$RESULTS"
