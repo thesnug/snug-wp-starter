@@ -2,6 +2,7 @@ name: CI
 run-name: ${{ github.event_name == 'pull_request_review' && (github.event.review.state == 'approved' && ((github.event.review.user.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association)) || (github.event.review.user.type == 'Bot' && github.event.review.user.id == 282752896)) && github.event.review.commit_id == github.event.pull_request.head.sha && !github.event.pull_request.draft) && format('Approved PR {0} at {1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('{0} at {1}', github.event_name, github.sha) }}
 
 on:
+  # Pin the approved PR source even though github.sha can be the merge ref.
   # The approval producer is a native GitHub review on this exact revision.
   # Trusted organization reviewers and the designated review App only. A reviewer must approve after readiness so an
   # earlier draft approval cannot start paid validation by itself.

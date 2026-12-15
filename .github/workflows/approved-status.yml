@@ -75,6 +75,10 @@ jobs:
             fi
             exit 0
           fi
+          # Actions REST head_sha is the PR head, while github.sha can be
+          # the merge commit. Verified on pull_request_review run 49612267452.
+          # Match both the API head and the live PR. Never infer a commit
+          # from the title alone. The suite explicitly checks out that head.
           run=$(gh api "$base/actions/runs/$RUN_ID")
           title=$(jq -r .display_title <<<"$run")
           [[ "$title" =~ ^Approved\ PR\ ([0-9]+)\ at\ ([0-9a-f]{40})$ ]] || exit 0
